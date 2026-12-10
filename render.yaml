@@ -1,0 +1,25 @@
+# DownTube Server — Render free-tier web service (Docker runtime).
+# Deploy: Render Dashboard -> New -> Blueprint -> pick this repo.
+services:
+  - type: web
+    name: downtube-server
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    dockerfilePath: ./Dockerfile
+    envVars:
+      # Optional shared secret. When set, /api/info and /api/download
+      # require header  X-API-Key: <value>. Leave unset to keep open.
+      - key: API_KEY
+        sync: false
+      # Optional YouTube cookies (base64 of a Netscape cookies.txt).
+      # Only needed if PO tokens are not enough on the server IP.
+      # Cookies can put the account at risk — see README-BN.md.
+      - key: YT_COOKIES_B64
+        sync: false
+      - key: POT_BASE_URL
+        value: http://127.0.0.1:4416
+      - key: UPDATE_YTDLP
+        value: "1"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "2"

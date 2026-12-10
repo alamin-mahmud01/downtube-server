@@ -1,0 +1,10 @@
+Flask>=3.0
+gunicorn>=22.0
+# yt-dlp stable 2026.12.06 has a web-client crash
+# (UnboundLocalError: new_player_ytcfg) that breaks the PO-token path.
+# The master branch fixes it, so install from master until a fixed
+# stable release ships, then switch back to: yt-dlp[default]>=2025.05.22
+yt-dlp[default] @ https://github.com/yt-dlp/yt-dlp/archive/refs/heads/master.zip
+# Keep this version in step with the provider server branch (Dockerfile
+# ARG POT_VERSION) — plugin and server major versions must match.
+bgutil-ytdlp-pot-provider==2.0.2
