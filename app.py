@@ -28,6 +28,7 @@ import shutil
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 from flask import Flask, jsonify, request, send_file
@@ -73,23 +74,38 @@ def _is_youtube(url):
     return bool(re.search(r"(youtube\.com|youtu\.be|youtube-nocookie\.com)", url or "", re.I))
 
 
-# Player-client attempts for YouTube. The first uses the web client so the
-# PO-token provider can mint tokens for it; the rest are fallbacks. Any
-# failure on one client falls through to the next (bot checks, missing
-# formats and extractor bugs all occur in the wild); the final error is
-# classified only after every attempt fails.
+# Player-client attempts for YouTube, ordered for datacenter IPs (Render):
+# web first so the PO-token provider can mint tokens for it, then the
+# clients that most often survive IP-based blocking. Any failure on one
+# client falls through to the next (bot checks, missing formats and
+# extractor bugs all occur in the wild); the final error is classified
+# only after every attempt fails. Each attempt gets a short socket
+# timeout and the whole info extraction is time-boxed, so a blocked IP
+# fails fast with a classified error instead of hanging.
 _YT_CLIENT_ATTEMPTS = [
-    ["web"],
-    ["android_vr"],
-    ["android"],
-    ["ios"],
-    ["tv"],
-    ["web_safari", "web_creator"],
-    ["web_embedded"],
+    ("web", ["web"]),
+    ("tv", ["tv"]),
+    ("ios", ["ios"]),
+    ("android_vr", ["android_vr"]),
+    ("web_safari,web_creator", ["web_safari", "web_creator"]),
+    ("web_embedded", ["web_embedded"]),
+    ("android", ["android"]),
 ]
 
-_BOT_MARKERS = ("sign in to confirm", "not a bot", "confirm you’re not a bot",
-                "confirm you're not a bot")
+INFO_BUDGET_SECONDS = int(os.environ.get("INFO_BUDGET_SECONDS", "45"))
+ATTEMPT_SOCKET_TIMEOUT = 15
+
+_BOT_MARKERS = (
+    "sign in to confirm", "not a bot", "confirm you’re not a bot",
+    "confirm you're not a bot",
+    # Empty/blocked player responses are how YouTube answers datacenter
+    # IPs it does not trust — same bot wall, different wording.
+    "failed to extract any player response",
+    "failed to extract any player",
+    "no video formats found",
+    "http error 403", "403 forbidden",
+    "please sign in", "login required",
+)
 _AGE_MARKERS = ("age-restricted", "age restricted", "confirm your age",
                 "inappropriate for some users")
 
@@ -118,10 +134,12 @@ def _base_opts():
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "socket_timeout": 30,
-        "retries": 5,
-        "fragment_retries": 10,
+        "socket_timeout": ATTEMPT_SOCKET_TIMEOUT,
+        "retries": 3,
+        "fragment_retries": 5,
         "file_access_retries": 3,
+        # The bgutil PO-token plugin reads its provider URL from here.
+        # Keep this in sync with POT_BASE_URL / the provider's port.
         "extractor_args": {
             "youtubepot-bgutilhttp": {"base_url": [POT_BASE_URL]},
         },
@@ -132,32 +150,113 @@ def _base_opts():
     return opts
 
 
-def _opts_for_attempt(url, clients):
+def _opts_for_attempt(url, clients, for_info=False):
     opts = _base_opts()
+    if for_info:
+        # Info must fail fast: fewer retries, the time-box does the rest.
+        opts["retries"] = 1
+        opts["fragment_retries"] = 1
     if _is_youtube(url) and clients:
         opts["extractor_args"]["youtube"] = {"player_client": clients}
     return opts
 
 
+def _extract_once(url, clients, timeout):
+    """One extraction attempt, hard-capped at `timeout` seconds.
+
+    yt-dlp can block well past its socket timeout (PO-token minting,
+    internal retries), so the attempt runs in a daemon thread and is
+    abandoned when the cap passes. Returns (info, error); exactly one
+    is set. A timeout yields error=None with info=None and the caller
+    records a "timeout" attempt.
+    """
+    box = {}
+
+    def _run():
+        try:
+            with yt_dlp.YoutubeDL(_opts_for_attempt(url, clients, for_info=True)) as ydl:
+                box["info"] = ydl.extract_info(url, download=False)
+        except Exception as exc:  # noqa: BLE001 - classified by caller
+            box["error"] = exc
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        return None, None
+    return box.get("info"), box.get("error")
+
+
 def _attempts_for(url):
-    if _is_youtube(url):
-        return _YT_CLIENT_ATTEMPTS
-    return [None]
+    """(label, clients) attempts. With cookies configured, the signed-in
+    web client goes first — it is the strongest path past the bot wall."""
+    if not _is_youtube(url):
+        return [("default", None)]
+    if _cookie_file():
+        return [("web+cookies", ["web"])] + _YT_CLIENT_ATTEMPTS[1:]
+    return _YT_CLIENT_ATTEMPTS
+
+
+def _classify_code(text):
+    """Short machine-readable class for one attempt's failure."""
+    t = (text or "").lower()
+    if _looks_like_bot_check(text):
+        return "bot_check"
+    if _looks_like_age_gate(text):
+        return "age_gate"
+    if "po token" in t or "bgutil" in t or "pot provider" in t:
+        return "pot_error"
+    if "unsupported url" in t or "is not a valid url" in t:
+        return "invalid_url"
+    if "video unavailable" in t or "private video" in t or "http error 404" in t:
+        return "not_found"
+    if "timed out" in t or "timeout" in t:
+        return "timeout"
+    return "server"
+
+
+class ExtractionFailed(Exception):
+    """All attempts failed; carries the per-attempt summary."""
+
+    def __init__(self, last_error, attempts):
+        super().__init__(str(last_error))
+        self.last_error = last_error
+        self.attempts = attempts
 
 
 def _extract_info(url):
-    """extract_info with YouTube client fallback on bot checks."""
+    """extract_info with YouTube client fallback, time-boxed.
+
+    Returns (info, attempts). Raises ExtractionFailed with the attempt
+    summary when every client fails, so callers can report exactly what
+    was tried. PO-token mint failures never abort the chain — the next
+    client is tried.
+    """
+    attempts = []
     last_error = None
-    for clients in _attempts_for(url):
-        try:
-            with yt_dlp.YoutubeDL(_opts_for_attempt(url, clients)) as ydl:
-                return ydl.extract_info(url, download=False)
-        except yt_dlp.utils.DownloadError as exc:
+    deadline = time.time() + INFO_BUDGET_SECONDS
+    for label, clients in _attempts_for(url):
+        remaining = deadline - time.time()
+        if attempts and remaining < 5:
+            attempts.append({"client": label, "result": "skipped_time_budget"})
+            continue
+        # Cap each attempt so one hanging client (e.g. a slow PO-token
+        # mint) cannot eat the whole budget: first attempt 25s, the
+        # rest 15s each, never beyond the overall deadline.
+        cap = 25.0 if not attempts else 15.0
+        info, exc = _extract_once(url, clients, timeout=max(5.0, min(remaining, cap)))
+        if info is not None:
+            attempts.append({"client": label, "result": "ok"})
+            return info, attempts
+        if exc is None:
+            last_error = TimeoutError(f"{label} attempt timed out")
+            attempts.append({"client": label, "result": "timeout"})
+        else:
             last_error = exc
-            if _is_youtube(url):
-                continue
-            raise
-    raise last_error
+            attempts.append({"client": label, "result": _classify_code(str(exc))})
+        if not _is_youtube(url):
+            raise ExtractionFailed(last_error, attempts)
+    raise ExtractionFailed(last_error, attempts)
 
 
 def _approx_size(fmt, duration):
@@ -252,28 +351,37 @@ def _build_info_payload(info):
     }
 
 
-def _error_response(message, status=502, code="server"):
-    return jsonify({"ok": False, "error": _clean_error(message), "code": code}), status
+def _error_response(message, status=502, code="server", attempts=None):
+    body = {"ok": False, "error": _clean_error(message), "code": code}
+    if attempts is not None:
+        body["attempts"] = attempts
+    return jsonify(body), status
 
 
-def _classify_error(exc):
+def _classify_error(exc, attempts=None):
     text = str(exc)
-    if _looks_like_bot_check(text):
+    results = [a.get("result") for a in (attempts or [])]
+    # If any client hit the bot wall, that is the story — even when the
+    # last attempt failed differently (e.g. a timeout afterwards).
+    if "bot_check" in results or _looks_like_bot_check(text):
         return _error_response(
             "YouTube is asking to confirm the request is not a bot. "
             "Try again in a moment, or set YT_COOKIES_B64 on the server.",
-            status=502, code="bot_check")
-    if _looks_like_age_gate(text):
+            status=502, code="bot_check", attempts=attempts)
+    if "age_gate" in results or _looks_like_age_gate(text):
         return _error_response(
             "This video is age-restricted and needs a signed-in account.",
-            status=403, code="age_gate")
+            status=403, code="age_gate", attempts=attempts)
     if "Unsupported URL" in text or "is not a valid URL" in text:
-        return _error_response("This link is not supported.", status=400, code="invalid_url")
+        return _error_response("This link is not supported.", status=400,
+                               code="invalid_url", attempts=attempts)
     if "Video unavailable" in text or "Private video" in text or "HTTP Error 404" in text:
-        return _error_response("This video is unavailable or private.", status=404, code="not_found")
+        return _error_response("This video is unavailable or private.", status=404,
+                               code="not_found", attempts=attempts)
     if "timed out" in text.lower() or "timeout" in text.lower():
-        return _error_response("The request timed out. Try again.", status=504, code="timeout")
-    return _error_response(text, status=502, code="server")
+        return _error_response("The request timed out. Try again.", status=504,
+                               code="timeout", attempts=attempts)
+    return _error_response(text, status=502, code="server", attempts=attempts)
 
 
 def _require_api_key():
@@ -296,6 +404,94 @@ def _cors(resp):
     return resp
 
 
+# --- PO-token mint diagnostics -------------------------------------------
+# /ping only proves the provider process is alive. pot_mint proves it can
+# actually mint a token from this server's network (BotGuard reachable).
+# The token itself is never returned — only success/failure + class.
+# Results are cached for 5 minutes and refreshed in a background thread,
+# because Render calls /api/health often and minting is not free.
+_POT_MINT_CACHE = {"value": None, "error": None, "at": 0.0}
+_POT_MINT_LOCK = threading.Lock()
+_POT_MINT_REFRESHING = False
+POT_MINT_CACHE_TTL = 300
+
+
+def _try_pot_mint(timeout=20):
+    """Attempt one real token mint. Returns (True/False/None, error_class).
+
+    None means the provider could not be reached at all (mint not
+    attempted); False means the mint ran and failed.
+    """
+    import json as _json
+
+    body = _json.dumps({}).encode("utf-8")
+    req = urllib.request.Request(
+        POT_BASE_URL + "/get_pot", data=body, method="POST",
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False, f"http_{resp.status}"
+            data = _json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        return False, f"http_{exc.code}"
+    except urllib.error.URLError:
+        return None, "provider_unreachable"
+    except TimeoutError:
+        return False, "timeout"
+    except Exception:
+        return False, "network"
+    # Provider returns session data incl. a token field; check presence
+    # only — never surface the value.
+    token = data.get("poToken") or data.get("po_token") or data.get("token")
+    if token:
+        return True, None
+    return False, "no_token_in_response"
+
+
+def _refresh_pot_mint():
+    global _POT_MINT_REFRESHING
+    try:
+        value, error = _try_pot_mint()
+        with _POT_MINT_LOCK:
+            _POT_MINT_CACHE["value"] = value
+            _POT_MINT_CACHE["error"] = error
+            _POT_MINT_CACHE["at"] = time.time()
+    finally:
+        with _POT_MINT_LOCK:
+            _POT_MINT_REFRESHING = False
+
+
+def _pot_mint_status(force=False):
+    global _POT_MINT_REFRESHING
+    if force:
+        _refresh_pot_mint()
+    with _POT_MINT_LOCK:
+        age = time.time() - _POT_MINT_CACHE["at"]
+        value = _POT_MINT_CACHE["value"]
+        error = _POT_MINT_CACHE["error"]
+        stale = age > POT_MINT_CACHE_TTL
+        refreshing = _POT_MINT_REFRESHING
+        if stale and not refreshing:
+            _POT_MINT_REFRESHING = True
+            refreshing = True
+    if stale and refreshing and not force:
+        threading.Thread(target=_refresh_pot_mint, daemon=True).start()
+    return value, error
+
+
+def _cookies_valid():
+    path = _cookie_file()
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(65536)
+        return bool(data.strip()) and b"youtube" in data.lower()
+    except OSError:
+        return False
+
+
 @app.route("/api/health", methods=["GET"])
 def health():
     pot_ok = False
@@ -305,12 +501,19 @@ def health():
             pot_ok = resp.status == 200
     except Exception:
         pot_ok = False
+    # ?deep=1 forces a synchronous mint attempt (manual diagnosis);
+    # plain health checks use the cached background result.
+    pot_mint, pot_mint_error = _pot_mint_status(
+        force=(request.args.get("deep") == "1"))
     return jsonify({
         "ok": True,
         "service": "DownTube Server",
         "yt-dlp": yt_dlp.version.__version__,
         "pot_provider": pot_ok,
+        "pot_mint": pot_mint,
+        "pot_mint_error": pot_mint_error,
         "cookies_configured": bool(_cookie_file()),
+        "cookies_valid": _cookies_valid(),
     })
 
 
@@ -332,9 +535,9 @@ def info():
             return jsonify(cached[1])
 
     try:
-        raw = _extract_info(url)
-    except yt_dlp.utils.DownloadError as exc:
-        return _classify_error(exc)
+        raw, _attempts = _extract_info(url)
+    except ExtractionFailed as exc:
+        return _classify_error(exc.last_error, attempts=exc.attempts)
     except Exception as exc:  # pragma: no cover - defensive
         return _error_response(str(exc), status=502, code="server")
 
@@ -425,20 +628,40 @@ def download():
     if not _download_semaphore.acquire(timeout=30):
         return _error_response("Server is busy. Try again in a moment.", status=503, code="busy")
 
+    # Probe first (time-boxed): find a client that can extract this URL
+    # before committing to a long download. A blocked IP now fails in
+    # ~45s with a classified error + attempts, instead of burning
+    # minutes per client inside the download loop. The working client
+    # goes first; the rest remain as fallbacks.
+    probe_attempts = []
+    download_attempts = _attempts_for(url)
+    if _is_youtube(url):
+        try:
+            _probe_info, probe_attempts = _extract_info(url)
+        except ExtractionFailed as exc:
+            return _classify_error(exc.last_error, attempts=exc.attempts)
+        working = [a["client"] for a in probe_attempts if a.get("result") == "ok"]
+        if working:
+            download_attempts = sorted(
+                download_attempts,
+                key=lambda lc: 0 if lc[0] == working[0] else 1)
+
     tmpdir = tempfile.mkdtemp(prefix="downtube-")
+    attempts = list(probe_attempts)
     try:
         last_error = None
         downloaded = None
         deadline = time.time() + DOWNLOAD_TIMEOUT
-        for clients in _attempts_for(url):
+        for label, clients in download_attempts:
             if last_error is not None and time.time() > deadline:
+                attempts.append({"client": label, "result": "skipped_time_budget"})
                 break
             opts = _opts_for_attempt(url, clients)
             opts.update({
                 "format": selector,
                 "outtmpl": os.path.join(tmpdir, "%(id)s.%(ext)s"),
                 "postprocessors": postprocessors,
-                "socket_timeout": 30,
+                "socket_timeout": ATTEMPT_SOCKET_TIMEOUT,
             })
             if merge_fmt:
                 opts["merge_output_format"] = merge_fmt
@@ -446,21 +669,26 @@ def download():
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                     downloaded = ydl.prepare_filename(info)
+                attempts.append({"client": label, "result": "ok"})
                 break
-            except yt_dlp.utils.DownloadError as exc:
+            except Exception as exc:
+                # DownloadError and anything else: record and fall through
+                # to the next client (a PO-token failure must not end the
+                # chain). Non-YouTube URLs have a single attempt anyway.
                 last_error = exc
+                attempts.append({"client": label, "result": _classify_code(str(exc))})
                 # Clean partials before the next attempt.
                 for name in os.listdir(tmpdir):
                     try:
                         os.remove(os.path.join(tmpdir, name))
                     except OSError:
                         pass
-                if _is_youtube(url):
-                    continue
-                raise
+                continue
 
         if downloaded is None:
-            raise last_error
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            _download_semaphore.release()
+            return _classify_error(last_error, attempts=attempts)
 
         # prepare_filename may not reflect postprocessor extension changes.
         if not os.path.exists(downloaded):
@@ -490,11 +718,11 @@ def download():
     except yt_dlp.utils.DownloadError as exc:
         shutil.rmtree(tmpdir, ignore_errors=True)
         _download_semaphore.release()
-        return _classify_error(exc)
+        return _classify_error(exc, attempts=attempts)
     except Exception as exc:  # pragma: no cover - defensive
         shutil.rmtree(tmpdir, ignore_errors=True)
         _download_semaphore.release()
-        return _error_response(str(exc), status=502, code="server")
+        return _error_response(str(exc), status=502, code="server", attempts=attempts)
 
 
 @app.route("/", methods=["GET"])
